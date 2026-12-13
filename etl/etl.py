@@ -36,7 +36,7 @@ CURSOS_A_IMPORTAR = [
         "autor": "AndrewFungKinHo",
         "tipo_fuente": "solo_video",
         "youtube_playlist_url": "https://youtube.com/playlist?list=PLR8GQrwPTwEp1JqCcvTFffGMhc6A3g8kw",
-        "idioma": "es",
+        "idioma": "en",
         "etiquetas_base": ["Programación", "Iniciación"],
         "id_prefijo": "curso1_python",
     },
@@ -75,6 +75,24 @@ CURSOS_A_IMPORTAR = [
         "idioma": "es",
         "etiquetas_base": ["JavaScript", "React", "Frontend"],
         "id_prefijo": "curso5_react",
+    }, 
+    {
+        "curso": "Intro to JS: Drawing & Animation",
+        "autor": "Khan Academy",
+        "tipo_fuente": "solo_video",
+        "youtube_playlist_url": "https://youtube.com/playlist?list=PLSQl0a2vh4HBAX-Kn3meISe0mrS0aIvvL&si=mcWrwjSwGg8psd3c",
+        "idioma": "en",
+        "etiquetas_base": ["JavaScript", "Drawing", "Animation", "Frontend"],
+        "id_prefijo": "curso6_jsAnimation",
+    },
+    {
+        "curso": "Curso de Git y GitHub",
+        "autor": "pildorasinformaticas",
+        "tipo_fuente": "solo_video",
+        "youtube_playlist_url": "https://youtube.com/playlist?list=PLU8oAlHdN5BlyaPFiNQcV0xDqy0eR35aU&si=-y-cDVmWn4is62uW",
+        "idioma": "es",
+        "etiquetas_base": ["Git", "GitHub", "Control de Versiones", "Desarrollo"],
+        "id_prefijo": "curso7_gitGitHub",
     },
 ]
 
