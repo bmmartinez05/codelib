@@ -541,9 +541,9 @@ function matchVideosToFiles(videos, files) {
 /* ========================================================================== */
 
 const TABS = [
-  { id: "cursos", label: "Cursos y Clases", icon: Layers },
-  { id: "url", label: "Importar Curso desde URL", icon: Link2 },
-  { id: "json", label: "Copia de Seguridad (JSON)", icon: DatabaseBackup },
+  { id: "cursos", label: "Cursos y clases", icon: Layers },
+  { id: "url", label: "Importar curso desde URL", icon: Link2 },
+  { id: "json", label: "Copia de seguridad (JSON)", icon: DatabaseBackup },
 ];
 
 export default function AdminPanel({
@@ -593,9 +593,7 @@ export default function AdminPanel({
     <section className="space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Panel de administración</h1>
-        <p className="mt-1 text-sm text-slate-500">
-          Los cambios se guardan en este navegador. Haz una copia de seguridad en JSON para conservarlos en el proyecto.
-        </p>
+        
       </div>
 
       <nav className="flex gap-1 overflow-x-auto border-b border-[#D9BAD2]/60" role="tablist">
@@ -1532,7 +1530,7 @@ function UrlImportTab({ collections, onImport }) {
         <div>
           <h2 className="text-lg font-semibold text-slate-900">Importar un curso entero</h2>
           <p className="mt-1 text-sm text-slate-500">
-            Elige el tipo de recurso, pega las URL y revisa la vista previa antes de añadir nada al catálogo.
+            Elige el tipo de recurso, pega las URL y revisa la vista previa antes de añadir el nuevo recurso al catálogo.
           </p>
         </div>
 
@@ -1600,28 +1598,7 @@ function UrlImportTab({ collections, onImport }) {
                     placeholder="https://www.youtube.com/playlist?list=…"
                   />
                 </Field>
-                <details
-                  open={showApiKey}
-                  onToggle={(e) => setShowApiKey(e.currentTarget.open)}
-                  className="rounded-lg bg-white px-4 py-3"
-                >
-                  <summary className="cursor-pointer text-sm text-slate-600">Tengo API Key de YouTube (opcional)</summary>
-                  <div className="mt-3 space-y-2">
-                    <input
-                      type="password"
-                      value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
-                      autoComplete="off"
-                      aria-label="API Key de YouTube"
-                      placeholder="AIza…"
-                      className="w-full rounded-lg border border-[#D9BAD2] bg-white px-3 py-2 font-mono text-sm outline-none focus:border-[#726CA8]"
-                    />
-                    <p className="text-xs text-slate-500">
-                      Con clave se usa la API oficial (más fiable, con fecha y descripción). Se guarda solo en este
-                      navegador. Sin clave se lee la página de la lista a través del proxy público allorigins.
-                    </p>
-                  </div>
-                </details>
+                
               </div>
             ) : (
               <Field label="Enlaces de YouTube *" error={errors.links}>

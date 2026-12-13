@@ -112,7 +112,7 @@ export default function MyProfile({
     <div className="mx-auto max-w-4xl space-y-8">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Mi Perfil</h1>
-        <p className="mt-1 text-sm text-slate-500">Gestiona los datos de tu cuenta en CodeLib UGR.</p>
+        <p className="mt-1 text-sm text-slate-500">Gestiona los datos de tu cuenta en CodeLib.</p>
       </div>
 
       {/* ----------------------------- Datos personales ----------------------------- */}
