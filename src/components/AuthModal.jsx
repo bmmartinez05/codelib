@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Eye, EyeOff, Loader2, LogIn, UserPlus, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, Eye, EyeOff, Loader2, LogIn, Mail, UserPlus, X } from "lucide-react";
+import { supabase } from "../supabase";
 
 /* -------------------------------------------------------------------------- */
 /* Configuración                                                              */
 /* -------------------------------------------------------------------------- */
 
-const MIN_PASSWORD_LENGTH = 4;
+const MIN_PASSWORD_LENGTH = 6;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const LOGIN_ERROR = "Correo o contraseña incorrectos";
 
@@ -13,74 +14,42 @@ const EMPTY_LOGIN = { email: "", password: "" };
 const EMPTY_REGISTER = { fullName: "", alias: "", email: "", password: "" };
 
 /* -------------------------------------------------------------------------- */
-/* Utilidades                                                                 */
+/* Mensajes de Supabase en español                                            */
 /* -------------------------------------------------------------------------- */
 
-// Correo comparable: sin espacios y en minúsculas
-function normalizeEmail(email) {
-  return String(email || "").replace(/\s+/g, "").toLowerCase();
-}
-
-function toHex(buffer) {
-  return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function randomSalt() {
-  const bytes = new Uint8Array(16);
-  if (window.crypto?.getRandomValues) window.crypto.getRandomValues(bytes);
-  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
-  return toHex(bytes);
-}
-
-/**
- * Hash de la contraseña con su sal: las cuentas nuevas nunca guardan la contraseña en claro.
- * Usa SHA-256 (Web Crypto, disponible en https y en localhost). Si el navegador
- * no lo ofrece, recurre a un hash simple no criptográfico.
- */
-async function hashPassword(password, salt) {
-  const text = `${salt}:${password}`;
-  if (window.crypto?.subtle) {
-    const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-    return `sha256:${toHex(digest)}`;
-  }
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return `fnv1a:${hash.toString(16)}`;
-}
-
-// ¿Coincide la contraseña con la del perfil? Los perfiles por defecto guardan
-// `password` en claro; las cuentas creadas aquí, `passwordHash` + `passwordSalt`.
-async function passwordMatches(profile, password) {
-  if (!profile) return false;
-  if (profile.passwordHash && profile.passwordSalt) {
-    return (await hashPassword(password, profile.passwordSalt)) === profile.passwordHash;
-  }
-  return typeof profile.password === "string" && profile.password === password;
+function translateError(error) {
+  const message = String(error?.message || error || "").toLowerCase();
+  if (!message) return "Ha ocurrido un error inesperado. Inténtalo de nuevo.";
+  if (message.includes("already registered") || message.includes("already been registered") || message.includes("already exists"))
+    return "Ya existe una cuenta con ese correo electrónico.";
+  if (message.includes("password should be at least") || message.includes("weak password"))
+    return `La contraseña debe tener al menos ${MIN_PASSWORD_LENGTH} caracteres.`;
+  if (message.includes("invalid format") || message.includes("unable to validate email") || (message.includes("email address") && message.includes("invalid")))
+    return "El formato del correo electrónico no es válido.";
+  if (message.includes("rate limit") || message.includes("too many requests") || message.includes("for security purposes"))
+    return "Demasiados intentos seguidos. Espera un minuto y vuelve a probar.";
+  if (message.includes("signups not allowed") || message.includes("signup is disabled"))
+    return "El registro de cuentas nuevas está desactivado en este momento.";
+  if (message.includes("failed to fetch") || message.includes("network"))
+    return "No se pudo conectar con el servidor. Revisa tu conexión a internet.";
+  if (message.includes("row-level security") || message.includes("permission denied"))
+    return "La cuenta se ha creado, pero no se pudo guardar el perfil (permisos de la tabla «profiles»).";
+  return "No se pudo completar la operación. Inténtalo de nuevo en unos segundos.";
 }
 
 /* -------------------------------------------------------------------------- */
 /* Componente                                                                 */
 /* -------------------------------------------------------------------------- */
 
-export default function AuthModal({
-  isOpen,
-  onClose,
-  profiles = [],
-  currentUser,
-  onSelectUser,
-  onRegister,
-  onRegisterUser, // nombre anterior de `onRegister`, por compatibilidad
-}) {
-  const register = onRegister || onRegisterUser;
-
+export default function AuthModal({ isOpen, onClose, currentUser }) {
   const [activeTab, setActiveTab] = useState("login");
   const [loginForm, setLoginForm] = useState(EMPTY_LOGIN);
   const [registerForm, setRegisterForm] = useState(EMPTY_REGISTER);
   const [loginError, setLoginError] = useState("");
   const [registerErrors, setRegisterErrors] = useState({});
+  const [registerError, setRegisterError] = useState("");
+  // Aviso tras registrarse si Supabase pide confirmar el correo
+  const [registerNotice, setRegisterNotice] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const dialogRef = useRef(null);
@@ -95,6 +64,8 @@ export default function AuthModal({
     setRegisterForm(EMPTY_REGISTER);
     setLoginError("");
     setRegisterErrors({});
+    setRegisterError("");
+    setRegisterNotice("");
     setShowPassword(false);
     setBusy(false);
   }, [isOpen]);
@@ -123,27 +94,36 @@ export default function AuthModal({
 
   if (!isOpen) return null;
 
-  const findByEmail = (email) => profiles.find((p) => normalizeEmail(p.email) === normalizeEmail(email));
-
   /* -------------------------------- Acciones -------------------------------- */
 
   const handleLogin = async (e) => {
     e.preventDefault();
     if (busy) return;
-    if (!normalizeEmail(loginForm.email) || !loginForm.password) {
+    const email = loginForm.email.trim();
+    const { password } = loginForm;
+    if (!email || !password) {
       setLoginError("Introduce tu correo electrónico y tu contraseña.");
       return;
     }
+
     setBusy(true);
+    setLoginError("");
     try {
-      const profile = findByEmail(loginForm.email);
-      // Mismo mensaje si el correo no existe o si la contraseña no coincide
-      if (!(await passwordMatches(profile, loginForm.password))) {
-        setLoginError(LOGIN_ERROR);
+      const { error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) {
+        const message = String(error.message || "").toLowerCase();
+        if (message.includes("email not confirmed")) {
+          setLoginError("Tienes que confirmar tu correo antes de entrar. Revisa tu bandeja de entrada.");
+        } else if (message.includes("failed to fetch") || message.includes("network")) {
+          setLoginError(translateError(error));
+        } else {
+          setLoginError(LOGIN_ERROR);
+        }
         return;
       }
-      onSelectUser(profile);
       onClose();
+    } catch (err) {
+      setLoginError(translateError(err));
     } finally {
       setBusy(false);
     }
@@ -153,7 +133,7 @@ export default function AuthModal({
     const next = {};
     const fullName = registerForm.fullName.trim();
     const alias = registerForm.alias.trim();
-    const email = normalizeEmail(registerForm.email);
+    const email = registerForm.email.trim();
 
     if (!fullName) next.fullName = "Introduce tu nombre y apellidos.";
     else if (fullName.split(/\s+/).length < 2) next.fullName = "Escribe al menos un nombre y un apellido.";
@@ -163,7 +143,6 @@ export default function AuthModal({
 
     if (!email) next.email = "Introduce tu correo electrónico.";
     else if (!EMAIL_PATTERN.test(email)) next.email = "El formato del correo no es válido.";
-    else if (findByEmail(email)) next.email = "Este correo electrónico ya está registrado.";
 
     if (!registerForm.password) next.password = "Introduce una contraseña.";
     else if (registerForm.password.length < MIN_PASSWORD_LENGTH)
@@ -175,23 +154,61 @@ export default function AuthModal({
 
   const handleRegister = async (e) => {
     e.preventDefault();
-    if (busy || !validateRegister()) return;
+    if (busy) return;
+    setRegisterError("");
+    setRegisterNotice("");
+    if (!validateRegister()) return;
+
+    const email = registerForm.email.trim();
+    const fullName = registerForm.fullName.trim().replace(/\s+/g, " ");
+    const alias = registerForm.alias.trim();
+
     setBusy(true);
     try {
-      const passwordSalt = randomSalt();
-      const passwordHash = await hashPassword(registerForm.password, passwordSalt);
-      // Las cuentas creadas aquí siempre son de estudiante; App la guarda y abre la sesión
-      register?.({
-        id: `user-${Date.now()}`,
-        fullName: registerForm.fullName.trim().replace(/\s+/g, " "),
-        alias: registerForm.alias.trim(),
-        email: normalizeEmail(registerForm.email),
-        role: "estudiante",
-        passwordHash,
-        passwordSalt,
-        createdAt: new Date().toISOString(),
-      });
+      const { data, error } = await supabase.auth.signUp({ email, password: registerForm.password });
+      if (error) {
+        setRegisterError(translateError(error));
+        return;
+      }
+
+      // Si el correo ya está registrado, Supabase puede devolver un usuario sin
+      // identidades en lugar de un error (para no revelar qué correos existen)
+      if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        setRegisterError("Ya existe una cuenta con ese correo electrónico.");
+        return;
+      }
+
+      if (data?.user) {
+        const { error: profileError } = await supabase.from("profiles").upsert({
+          id: data.user.id,
+          email,
+          full_name: fullName,
+          alias,
+          role: "estudiante",
+          favs: [],
+          later: [],
+          done: [],
+        });
+
+        // Sin sesión (Supabase pide confirmar el correo) la tabla puede rechazar la
+        // escritura: se avisa al usuario de que confirme su correo
+        if (!data.session) {
+          setRegisterNotice(
+            `Te hemos enviado un correo a ${email}. Ábrelo y pulsa el enlace de confirmación; después ya podrás iniciar sesión.`
+          );
+          setRegisterForm(EMPTY_REGISTER);
+          return;
+        }
+
+        if (profileError) {
+          setRegisterError(translateError(profileError));
+          return;
+        }
+      }
+
       onClose();
+    } catch (err) {
+      setRegisterError(translateError(err));
     } finally {
       setBusy(false);
     }
@@ -205,6 +222,7 @@ export default function AuthModal({
   const updateRegister = (field) => (e) => {
     setRegisterForm((prev) => ({ ...prev, [field]: e.target.value }));
     setRegisterErrors((prev) => ({ ...prev, [field]: undefined }));
+    setRegisterError("");
   };
 
   const inputClass = (hasError) =>
@@ -249,7 +267,9 @@ export default function AuthModal({
               Tu cuenta en CodeLib UGR
             </h2>
             <p className="mt-0.5 text-sm text-slate-500">
-              {currentUser ? `Sesión actual: ${currentUser.alias}` : "Las cuentas se guardan en este navegador."}
+              {currentUser
+                ? `Sesión actual: ${currentUser.alias || currentUser.email}`
+                : "Entra con tu cuenta o crea una nueva."}
             </p>
           </div>
           <button
@@ -326,7 +346,7 @@ export default function AuthModal({
                 className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#726CA8] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#5E5891] disabled:opacity-70"
               >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogIn className="h-4 w-4" />}
-                Entrar
+                {busy ? "Entrando…" : "Entrar"}
               </button>
 
               <p className="text-center text-sm text-slate-500">
@@ -340,6 +360,27 @@ export default function AuthModal({
                 </button>
               </p>
             </form>
+          ) : registerNotice ? (
+            <div className="space-y-4 py-2 text-center">
+              <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#5782A6]/15 text-[#3F6382]">
+                <Mail className="h-6 w-6" />
+              </span>
+              <h3 className="font-semibold text-slate-900">Confirma tu correo</h3>
+              <p role="status" className="text-sm text-slate-600">
+                {registerNotice}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setRegisterNotice("");
+                  setActiveTab("login");
+                }}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#726CA8] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#5E5891]"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                Ir a Iniciar sesión
+              </button>
+            </div>
           ) : (
             <form onSubmit={handleRegister} noValidate className="space-y-4">
               <label className="block">
@@ -408,6 +449,8 @@ export default function AuthModal({
                 {registerErrors.password && <FieldError>{registerErrors.password}</FieldError>}
               </label>
 
+              {registerError && <FieldError>{registerError}</FieldError>}
+
               <div className="flex justify-end gap-3 border-t border-[#D9BAD2]/40 pt-4">
                 <button
                   type="button"
@@ -422,7 +465,7 @@ export default function AuthModal({
                   className="inline-flex items-center gap-2 rounded-lg bg-[#726CA8] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#5E5891] disabled:opacity-70"
                 >
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserPlus className="h-4 w-4" />}
-                  Crear cuenta y entrar
+                  {busy ? "Creando cuenta…" : "Crear cuenta"}
                 </button>
               </div>
             </form>

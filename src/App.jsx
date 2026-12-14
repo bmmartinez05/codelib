@@ -26,7 +26,11 @@ import AuthModal from "./components/AuthModal";
 import { LanguageBadge, LANGUAGE_STYLES, detectLanguage } from "./components/LanguageIcon";
 import MyProfile from "./components/MyProfile";
 import TutorialDetail from "./components/TutorialDetail";
-import catalogoData from "./data/catalogo.json";
+import initialCatalog from "./data/catalogo.json";
+
+
+import { supabase } from "./supabase";
+
 import {
   describeReason,
   getInitials,
@@ -37,51 +41,19 @@ import {
 } from "./utils/catalogUtils";
 
 /* -------------------------------------------------------------------------- */
-/* Persistencia en localStorage                                               */
+/* Datos en Supabase                                                          */
 /* -------------------------------------------------------------------------- */
 
-const PROFILES_KEY = "codelib_profiles";
-const CURRENT_USER_KEY = "codelib_current_user_id";
-const favoritesKey = (userId) => `codelib_favs_${userId}`;
-// Listas de seguimiento por usuario: "Pendiente de ver" y "Completado"
-const watchLaterKey = (userId) => `codelib_later_${userId}`;
-const completedKey = (userId) => `codelib_done_${userId}`;
-// Nombres de la versión anterior: se leen una vez para no perder lo ya marcado
-const LEGACY_KEYS = new Map([
-  [watchLaterKey, (userId) => `codelib_watchlater_${userId}`],
-  [completedKey, (userId) => `codelib_completed_${userId}`],
-]);
-const TRACKING_KEYS = [favoritesKey, watchLaterKey, completedKey];
-const CUSTOM_RESOURCES_KEY = "codelib-recursos-admin";
-// Versiones editadas por un administrador de recursos que vienen del ETL
-// ({ id: registro completo }). Tienen prioridad sobre catalogo.json.
-const EDITED_RESOURCES_KEY = "codelib-recursos-editados";
-// IDs de recursos de catalogo.json eliminados desde el panel (no se borran del
-// archivo: se ocultan; restaurar una copia de seguridad puede recuperarlos)
-const HIDDEN_RESOURCES_KEY = "codelib-recursos-ocultos";
-const ORIGINAL_IDS = new Set(catalogoData.map((r) => r.id));
+// Tabla de perfiles: una fila por usuario autenticado (id = auth.users.id)
+const PROFILE_COLUMNS = "id, email, full_name, alias, role, favs, later, done";
+// Columna de `profiles` donde se guarda cada lista de "Mis Recursos"
+const LIST_COLUMNS = { favorites: "favs", watchLater: "later", completed: "done" };
+// Cambios del Panel Admin sobre catalogo.json: una única fila con id = 1
+const OVERRIDES_ROW_ID = 1;
+const EMPTY_OVERRIDES = { upserted: [], deleted_ids: [] };
 
-// Cuentas por defecto: se fusionan siempre con las guardadas, así que estas dos
-// funcionan siempre al iniciar sesión. La contraseña va en claro solo porque son
-// cuentas de prueba; las creadas desde "Crear cuenta" guardan un hash con sal.
-const DEFAULT_PROFILES = [
-  {
-    id: "default-admin",
-    fullName: "Administrador Biblioteca",
-    alias: "Admin",
-    email: "admin@codelib.es",
-    password: "1234",
-    role: "admin",
-  },
-  {
-    id: "default-student",
-    fullName: "Estudiante prueba",
-    alias: "Estudiante",
-    email: "estudiante@codelib.es",
-    password: "1234",
-    role: "estudiante",
-  },
-];
+const ORIGINAL_IDS = new Set(initialCatalog.map((r) => r.id));
+const INITIAL_BY_ID = new Map(initialCatalog.map((r) => [r.id, r]));
 
 // Pestañas internas de "Mis Recursos"
 const RESOURCE_TABS = [
@@ -91,87 +63,64 @@ const RESOURCE_TABS = [
   { id: "recomendados", label: "Recomendados", icon: Sparkles },
 ];
 
-// localStorage puede fallar (modo privado, cuota llena...): nunca rompemos la app
-function loadFromStorage(key, fallback) {
-  try {
-    const raw = window.localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : fallback;
-  } catch {
-    return fallback;
+const asIdList = (value) => (Array.isArray(value) ? value.filter((id) => typeof id === "string") : []);
+
+// Fila de `profiles` -> objeto que esperan los componentes (fullName en lugar de full_name)
+function profileToUser(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    email: row.email || "",
+    fullName: row.full_name || "",
+    alias: row.alias || row.full_name || String(row.email || "").split("@")[0] || "Usuario",
+    role: row.role === "admin" ? "admin" : "estudiante",
+  };
+}
+
+// Comparación estable de registros (el orden de las claves no importa)
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+      .join(",")}}`;
   }
+  return JSON.stringify(value ?? null);
+}
+const sameRecord = (a, b) => stableStringify(a) === stableStringify(b);
+
+function sanitizeOverrides(row) {
+  const upserted = Array.isArray(row?.upserted)
+    ? row.upserted.filter((r) => r && typeof r === "object" && typeof r.id === "string")
+    : [];
+  return { upserted, deleted_ids: asIdList(row?.deleted_ids) };
 }
 
-function saveToStorage(key, value) {
-  try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    /* sin persistencia: la app sigue funcionando en memoria */
+// Catálogo = catalogo.json sin los IDs borrados + los registros de `upserted`
+// (sustituyen al original con el mismo id o se añaden al final si son nuevos)
+function buildCatalog(base, overrides) {
+  const deleted = new Set(overrides.deleted_ids);
+  const upsertedById = new Map(overrides.upserted.map((r) => [r.id, r]));
+  const result = base.filter((r) => !deleted.has(r.id)).map((r) => upsertedById.get(r.id) || r);
+  const present = new Set(result.map((r) => r.id));
+  for (const r of overrides.upserted) {
+    if (!present.has(r.id) && !(INITIAL_BY_ID.has(r.id) && deleted.has(r.id))) {
+      result.push(r);
+      present.add(r.id);
+    }
   }
+  return result;
 }
 
-const emailKey = (email) => String(email || "").replace(/\s+/g, "").toLowerCase();
-
-// Une DEFAULT_PROFILES con los perfiles guardados, sin duplicados por correo.
-// Las cuentas por defecto conservan siempre su id, correo, contraseña y rol
-// (si el usuario les cambió el alias, se respeta). El resto se mantiene tal cual.
-function mergeWithDefaults(stored) {
-  const list = Array.isArray(stored) ? stored.filter((p) => p && p.id && p.email) : [];
-  const defaultEmails = new Set(DEFAULT_PROFILES.map((p) => emailKey(p.email)));
-  const merged = DEFAULT_PROFILES.map((def) => {
-    const saved = list.find((p) => p.id === def.id && emailKey(p.email) === emailKey(def.email));
-    return saved?.alias ? { ...def, alias: saved.alias } : def;
-  });
-  const seen = new Set(defaultEmails);
-  for (const p of list) {
-    const key = emailKey(p.email);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(p);
-  }
-  return merged;
+// Lo contrario: a partir del catálogo completo, qué hay que guardar en catalog_overrides
+function diffCatalog(nextCatalog) {
+  const nextIds = new Set(nextCatalog.map((r) => r.id));
+  return {
+    deleted_ids: initialCatalog.filter((r) => !nextIds.has(r.id)).map((r) => r.id),
+    upserted: nextCatalog.filter((r) => !INITIAL_BY_ID.has(r.id) || !sameRecord(INITIAL_BY_ID.get(r.id), r)),
+  };
 }
-
-function loadProfiles() {
-  const merged = mergeWithDefaults(loadFromStorage(PROFILES_KEY, []));
-  saveToStorage(PROFILES_KEY, merged);
-  return merged;
-}
-
-// Sin sesión guardada (o con un id que ya no existe) se navega como invitado
-function loadCurrentUserId(profiles) {
-  let storedId = null;
-  try {
-    storedId = window.localStorage.getItem(CURRENT_USER_KEY);
-  } catch {
-    /* ignorado */
-  }
-  return profiles.some((p) => p.id === storedId) ? storedId : null;
-}
-
-// Al cerrar sesión la clave se borra de localStorage
-function saveCurrentUserId(id) {
-  try {
-    if (id) window.localStorage.setItem(CURRENT_USER_KEY, id);
-    else window.localStorage.removeItem(CURRENT_USER_KEY);
-  } catch {
-    /* ignorado */
-  }
-}
-
-function loadIdList(key, userId) {
-  if (!userId) return [];
-  let list = loadFromStorage(key(userId), null);
-  const legacy = LEGACY_KEYS.get(key);
-  if (list === null && legacy) {
-    list = loadFromStorage(legacy(userId), []);
-    if (Array.isArray(list) && list.length) saveToStorage(key(userId), list);
-  }
-  return Array.isArray(list) ? list : [];
-}
-
-const loadFavorites = (userId) => loadIdList(favoritesKey, userId);
-const loadWatchLater = (userId) => loadIdList(watchLaterKey, userId);
-const loadCompleted = (userId) => loadIdList(completedKey, userId);
 
 // Obtiene el ID del vídeo de YouTube (para detectar vídeos repetidos al importar)
 function getYouTubeId(resource) {
@@ -243,38 +192,27 @@ function tagColor(tag) {
 /* -------------------------------------------------------------------------- */
 
 export default function App() {
-  // Perfiles y sesión
-  const [profiles, setProfiles] = useState(loadProfiles);
-  const [currentUserId, setCurrentUserId] = useState(() => loadCurrentUserId(profiles));
-  const currentUser = profiles.find((p) => p.id === currentUserId) || null;
+  // Sesión de Supabase y perfil (fila de `profiles`)
+  const [authUser, setAuthUser] = useState(null);
+  const [profileRow, setProfileRow] = useState(null);
+  const currentUser = useMemo(() => profileToUser(profileRow), [profileRow]);
   const isAdmin = currentUser?.role === "admin";
 
-  // Favoritos del usuario activo (cada perfil tiene su propia clave)
-  const [favorites, setFavorites] = useState(() => loadFavorites(currentUserId));
-  const [watchLater, setWatchLater] = useState(() => loadWatchLater(currentUserId));
-  const [completed, setCompleted] = useState(() => loadCompleted(currentUserId));
+  // Listas de "Mis Recursos" del usuario activo (columnas favs, later y done)
+  const [favorites, setFavorites] = useState([]);
+  const [watchLater, setWatchLater] = useState([]);
+  const [completed, setCompleted] = useState([]);
 
-  // Catálogo = datos del ETL (con las ediciones de los administradores aplicadas)
-  // + recursos añadidos por administradores
-  const [customResources, setCustomResources] = useState(() => {
-    const stored = loadFromStorage(CUSTOM_RESOURCES_KEY, []);
-    return Array.isArray(stored) ? stored : [];
-  });
-  const [editedResources, setEditedResources] = useState(() => {
-    const stored = loadFromStorage(EDITED_RESOURCES_KEY, {});
-    return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
-  });
-  const [hiddenIds, setHiddenIds] = useState(() => {
-    const stored = loadFromStorage(HIDDEN_RESOURCES_KEY, []);
-    return Array.isArray(stored) ? stored : [];
-  });
-  const catalog = useMemo(() => {
-    const hidden = new Set(hiddenIds);
-    return [
-      ...catalogoData.filter((r) => !hidden.has(r.id)).map((r) => editedResources[r.id] || r),
-      ...customResources.filter((r) => !ORIGINAL_IDS.has(r.id)),
-    ];
-  }, [customResources, editedResources, hiddenIds]);
+  // Catálogo híbrido: catalogo.json + cambios del Panel Admin (catalog_overrides, id = 1)
+  const [overrides, setOverrides] = useState(EMPTY_OVERRIDES);
+  const [overridesLoaded, setOverridesLoaded] = useState(false);
+  const catalog = useMemo(() => buildCatalog(initialCatalog, overrides), [overrides]);
+  // Última versión del catálogo, para encadenar varios cambios seguidos sin perder ninguno
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+
+  // Aviso cuando no se puede guardar algo en Supabase
+  const [syncError, setSyncError] = useState("");
 
   const [activeTab, setActiveTab] = useState("inicio");
   const [resourcesTab, setResourcesTab] = useState("favoritos");
@@ -288,21 +226,118 @@ export default function App() {
   const [selectedCollection, setSelectedCollection] = useState("");
   const [filters, setFilters] = useState(EMPTY_FILTERS);
 
+  /* ------------------------------ Supabase: sesión ----------------------------- */
+
+  // Sesión actual al abrir la web y cambios posteriores (entrar, salir, renovar token).
+  // Dentro del callback solo se guarda el usuario: el perfil se carga en otro efecto,
+  // porque Supabase desaconseja hacer otras llamadas dentro de onAuthStateChange.
   useEffect(() => {
-    saveToStorage(PROFILES_KEY, profiles);
-  }, [profiles]);
+    let active = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (active) setAuthUser(data?.session?.user ?? null);
+    });
+    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+      setAuthUser(session?.user ?? null);
+    });
+    return () => {
+      active = false;
+      data?.subscription?.unsubscribe();
+    };
+  }, []);
+
+  // Carga la fila de `profiles` del usuario (o la crea si aún no existe)
+  const loadProfile = async (user) => {
+    const { data, error } = await supabase.from("profiles").select(PROFILE_COLUMNS).eq("id", user.id).maybeSingle();
+    if (error) throw error;
+    if (data) return data;
+
+    const emailName = String(user.email || "").split("@")[0];
+    const fallback = {
+      id: user.id,
+      email: user.email || "",
+      full_name: user.user_metadata?.full_name || emailName,
+      alias: user.user_metadata?.alias || emailName,
+      role: "estudiante",
+      favs: [],
+      later: [],
+      done: [],
+    };
+    // ignoreDuplicates: si "Crear cuenta" ya guardó el perfil, no se sobrescribe
+    const { error: insertError } = await supabase.from("profiles").upsert(fallback, { ignoreDuplicates: true });
+    if (insertError) throw insertError;
+    const { data: created, error: readError } = await supabase
+      .from("profiles")
+      .select(PROFILE_COLUMNS)
+      .eq("id", user.id)
+      .maybeSingle();
+    if (readError) throw readError;
+    return created || fallback;
+  };
+
+  const applyProfile = (row) => {
+    setProfileRow(row);
+    setFavorites(asIdList(row?.favs));
+    setWatchLater(asIdList(row?.later));
+    setCompleted(asIdList(row?.done));
+  };
+
+  const refreshProfile = async (user = authUser) => {
+    if (!user) return;
+    try {
+      applyProfile(await loadProfile(user));
+    } catch {
+      setSyncError("No se pudo cargar tu perfil. Recarga la página para intentarlo de nuevo.");
+    }
+  };
+
+  const authUserId = authUser?.id ?? null;
+  useEffect(() => {
+    if (!authUserId) {
+      applyProfile(null);
+      return;
+    }
+    refreshProfile(authUser);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authUserId]);
+
+  /* --------------------------- Supabase: catálogo --------------------------- */
 
   useEffect(() => {
-    saveToStorage(CUSTOM_RESOURCES_KEY, customResources);
-  }, [customResources]);
+    let active = true;
+    supabase
+      .from("catalog_overrides")
+      .select("upserted, deleted_ids")
+      .eq("id", OVERRIDES_ROW_ID)
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error) setSyncError("No se pudieron cargar los cambios del catálogo. Se muestra el catálogo original.");
+        else setOverrides(sanitizeOverrides(data));
+        setOverridesLoaded(!error);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
-  useEffect(() => {
-    saveToStorage(EDITED_RESOURCES_KEY, editedResources);
-  }, [editedResources]);
-
-  useEffect(() => {
-    saveToStorage(HIDDEN_RESOURCES_KEY, hiddenIds);
-  }, [hiddenIds]);
+  // Guarda el catálogo completo como diferencias respecto a catalogo.json
+  const handleSaveCatalog = async (nextCatalog) => {
+    if (!overridesLoaded) {
+      setSyncError("Los cambios del catálogo aún no se han cargado: espera un momento y vuelve a intentarlo.");
+      return false;
+    }
+    const next = diffCatalog(nextCatalog);
+    catalogRef.current = nextCatalog;
+    setOverrides(next);                       // la web se actualiza al momento
+    const { error } = await supabase
+      .from("catalog_overrides")
+      .upsert({ id: OVERRIDES_ROW_ID, upserted: next.upserted, deleted_ids: next.deleted_ids });
+    if (error) {
+      setSyncError("No se pudieron guardar los cambios del catálogo en Supabase (¿tienes permisos de administrador?).");
+      return false;
+    }
+    return true;
+  };
 
   // Sin sesión no hay Mis Recursos, perfil ni panel; sin rol admin, no hay panel
   useEffect(() => {
@@ -437,39 +472,27 @@ export default function App() {
 
   const openAuth = () => setAuthOpen(true);
 
-  const toggleFavorite = (id) => {
+  // Añade o quita un recurso de una lista y guarda la columna en `profiles`.
+  // Antes de guardar se quitan los IDs que ya no existen en el catálogo.
+  const toggleInList = (listName, setter, list, id) => {
     if (!currentUser) {
-      openAuth();                       // sin sesión, la estrella invita a entrar
+      openAuth();                       // sin sesión, los botones invitan a entrar
       return;
     }
-    setFavorites((prev) => {
-      const next = prev.includes(id) ? prev.filter((f) => f !== id) : [...prev, id];
-      saveToStorage(favoritesKey(currentUser.id), next);
-      return next;
-    });
+    const toggled = list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
+    const next = overridesLoaded ? toggled.filter((x) => catalogIds.has(x)) : toggled;
+    setter(next);
+    supabase
+      .from("profiles")
+      .update({ [LIST_COLUMNS[listName]]: next })
+      .eq("id", currentUser.id)
+      .then(({ error }) => {
+        if (error) setSyncError("No se pudo guardar el cambio en tu cuenta. Comprueba tu conexión.");
+      });
   };
-
-  // Añade o quita un recurso de una lista de seguimiento del usuario activo
-  const toggleInList = (setter, key, id) => {
-    if (!currentUser) {
-      openAuth();
-      return;
-    }
-    setter((prev) => {
-      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
-      saveToStorage(key(currentUser.id), next);
-      return next;
-    });
-  };
-  const toggleWatchLater = (id) => toggleInList(setWatchLater, watchLaterKey, id);
-  const toggleCompleted = (id) => toggleInList(setCompleted, completedKey, id);
-
-  // Carga las tres listas de un perfil (o las vacía al cerrar sesión)
-  const loadTracking = (userId) => {
-    setFavorites(loadFavorites(userId));
-    setWatchLater(loadWatchLater(userId));
-    setCompleted(loadCompleted(userId));
-  };
+  const toggleFavorite = (id) => toggleInList("favorites", setFavorites, favorites, id);
+  const toggleWatchLater = (id) => toggleInList("watchLater", setWatchLater, watchLater, id);
+  const toggleCompleted = (id) => toggleInList("completed", setCompleted, completed, id);
 
   const goTo = (tabId) => {
     setSelectedTutorial(null);
@@ -494,37 +517,26 @@ export default function App() {
     goTo("recursos");
   };
 
-  // Iniciar sesión o cambiar de cuenta: se cargan los favoritos de ese perfil.
-  // Se queda en la vista actual (p. ej. si se entró desde la estrella de una tarjeta).
-  const selectUser = (profile) => {
-    const id = typeof profile === "string" ? profile : profile?.id;
-    if (!id) return;
-    setCurrentUserId(id);
-    saveCurrentUserId(id);
-    loadTracking(id);
-  };
-
-  // Cuenta nueva desde "Crear cuenta": siempre estudiante. Se guarda (el efecto de
-  // `profiles` la persiste en localStorage) y se inicia sesión automáticamente.
-  const registerUser = (newUser) => {
-    const user = { ...newUser, email: emailKey(newUser.email), role: "estudiante" };
-    if (profiles.some((p) => emailKey(p.email) === user.email)) return;
-    setProfiles((prev) => [...prev, user]);
-    setCurrentUserId(user.id);
-    saveCurrentUserId(user.id);
-    loadTracking(user.id);
-  };
-
-  const logout = () => {
-    setCurrentUserId(null);
-    saveCurrentUserId(null);
-    loadTracking(null);
+  // Cerrar sesión: Supabase avisa con onAuthStateChange y el perfil se limpia
+  const logout = async () => {
+    await supabase.auth.signOut();
+    setAuthUser(null);
+    applyProfile(null);
     goTo("inicio");
   };
 
-  const updateAlias = (alias) => {
+  const updateAlias = async (alias) => {
     if (!currentUser) return;
-    setProfiles((prev) => prev.map((p) => (p.id === currentUser.id ? { ...p, alias } : p)));
+    setProfileRow((prev) => (prev ? { ...prev, alias } : prev));
+    const { error } = await supabase.from("profiles").update({ alias }).eq("id", currentUser.id);
+    if (error) setSyncError("No se pudo guardar el alias. Inténtalo de nuevo.");
+  };
+
+  // Al cerrar el modal de acceso se relee el perfil: tras "Crear cuenta", el modal
+  // guarda nombre y alias en `profiles` justo después de iniciar la sesión
+  const closeAuth = () => {
+    setAuthOpen(false);
+    if (authUser) refreshProfile(authUser);
   };
 
   // Desde Inicio: la búsqueda abre el catálogo en modo vídeos con los resultados
@@ -582,56 +594,32 @@ export default function App() {
     if (original && catalog.some((r) => r.id === original.id)) setSelectedTutorial(original);
   };
 
-  // Guarda la edición: los del ETL como versión editada, los propios en su lista.
+  // Guarda la edición de un recurso.
   // Si se editó desde "Editar este recurso", se vuelve al tutorial ya actualizado;
   // si se editó desde el propio panel ({ stayInPanel: true }), se sigue en el panel.
   const updateResource = (record, { stayInPanel = false } = {}) => {
-    if (ORIGINAL_IDS.has(record.id)) {
-      setEditedResources((prev) => ({ ...prev, [record.id]: record }));
-    } else {
-      setCustomResources((prev) => prev.map((r) => (r.id === record.id ? record : r)));
-    }
+    const current = catalogRef.current;
+    const exists = current.some((r) => r.id === record.id);
+    handleSaveCatalog(exists ? current.map((r) => (r.id === record.id ? record : r)) : [...current, record]);
     setEditingTutorial(null);
     if (!stayInPanel) setSelectedTutorial(record);
   };
 
+  // Vuelve a la versión de catalogo.json de un recurso editado
   const restoreOriginal = (id) => {
-    setEditedResources((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
+    const original = INITIAL_BY_ID.get(id);
+    if (!original) return;
+    handleSaveCatalog(catalogRef.current.map((r) => (r.id === id ? original : r)));
+    if (selectedTutorial?.id === id) setSelectedTutorial(original);
   };
 
-  // Eliminar recursos: los añadidos desde la web se borran; los de catalogo.json se
-  // ocultan (y se descarta su versión editada). En ambos casos se quitan de las
-  // listas (favoritos, pendientes, completados) de todos los perfiles.
+  // Eliminar recursos (de catalogo.json o añadidos desde la web). Las listas de los
+  // usuarios se filtran contra el catálogo, así que ningún contador se queda colgado.
   const deleteResources = (ids) => {
     const toDelete = new Set(ids);
     if (toDelete.size === 0) return;
-    const originals = ids.filter((id) => ORIGINAL_IDS.has(id));
-    setCustomResources((prev) => prev.filter((r) => !toDelete.has(r.id)));
-    if (originals.length) {
-      setHiddenIds((prev) => [...new Set([...prev, ...originals])]);
-      setEditedResources((prev) => {
-        const next = { ...prev };
-        for (const id of originals) delete next[id];
-        return next;
-      });
-    }
+    handleSaveCatalog(catalogRef.current.filter((r) => !toDelete.has(r.id)));
     if (selectedTutorial && toDelete.has(selectedTutorial.id)) setSelectedTutorial(null);
-    for (const p of profiles) {
-      for (const key of TRACKING_KEYS) {
-        const list = loadIdList(key, p.id);
-        if (list.some((f) => toDelete.has(f))) {
-          saveToStorage(key(p.id), list.filter((f) => !toDelete.has(f)));
-        }
-      }
-    }
-    const keep = (prev) => prev.filter((f) => !toDelete.has(f));
-    setFavorites(keep);
-    setWatchLater(keep);
-    setCompleted(keep);
   };
 
   const deleteResource = (id) => deleteResources([id]);
@@ -640,100 +628,73 @@ export default function App() {
   // existe en el mismo curso se actualiza conservando su id; si no, se añade.
   const importResources = (items) => {
     const keyOf = (r) => `${r.dc_relation_isPartOf || ""}::${getYouTubeId(r) || r.id}`;
-    const byKey = new Map(catalog.map((r) => [keyOf(r), r]));
-    const byId = new Map(catalog.map((r) => [r.id, r]));
-    const usedIds = new Set(catalog.map((r) => r.id));
-    const edits = {};
-    const customUpdates = new Map();
-    const additions = [];
+    const next = [...catalogRef.current];
+    const indexByKey = new Map(next.map((r, i) => [keyOf(r), i]));
+    const indexById = new Map(next.map((r, i) => [r.id, i]));
+    const usedIds = new Set(next.map((r) => r.id));
     let added = 0;
     let updated = 0;
 
-    // Un recurso de catalogo.json que se había eliminado vuelve si se importa de nuevo
-    const hidden = new Set(hiddenIds);
-    const revived = [];
-
     for (const item of items) {
-      if (item.id && hidden.has(item.id) && ORIGINAL_IDS.has(item.id)) {
-        edits[item.id] = item;
-        revived.push(item.id);
-        added += 1;
-        continue;
-      }
-      const existing = byKey.get(keyOf(item)) || (item.id && byId.get(item.id));
-      if (existing) {
-        const record = { ...item, id: existing.id };
-        if (ORIGINAL_IDS.has(existing.id)) edits[existing.id] = record;
-        else customUpdates.set(existing.id, record);
+      const index = indexByKey.get(keyOf(item)) ?? (item.id ? indexById.get(item.id) : undefined);
+      if (index !== undefined) {
+        next[index] = { ...item, id: next[index].id };
         updated += 1;
         continue;
       }
+      // Un recurso de catalogo.json que se había eliminado conserva su id al volver
       const base = item.id || `import-${getYouTubeId(item) || Date.now()}`;
       let id = base;
       for (let n = 2; usedIds.has(id); n += 1) id = `${base}-${n}`;
       usedIds.add(id);
       const record = { ...item, id };
-      byKey.set(keyOf(record), record);
-      additions.push(record);
+      indexByKey.set(keyOf(record), next.length);
+      indexById.set(id, next.length);
+      next.push(record);
       added += 1;
     }
 
-    if (Object.keys(edits).length) setEditedResources((prev) => ({ ...prev, ...edits }));
-    if (revived.length) setHiddenIds((prev) => prev.filter((id) => !revived.includes(id)));
-    setCustomResources((prev) => [...prev.map((r) => customUpdates.get(r.id) || r), ...additions]);
+    handleSaveCatalog(next);
     return { added, updated };
   };
 
-  // Restaurar una copia de seguridad: el catálogo pasa a ser exactamente el del archivo.
-  // Los recursos de catalogo.json que no están en la copia se ocultan; los que están,
-  // se guardan como versión editada solo si cambian respecto al original.
+  // Restaurar una copia de seguridad: el catálogo pasa a ser exactamente el del archivo
   const restoreCatalog = (items) => {
-    const originalsById = new Map(catalogoData.map((r) => [r.id, r]));
     const seen = new Set();
-    const edits = {};
-    const customs = [];
-    items.forEach((item, index) => {
+    const next = items.map((item, index) => {
       let id = item.id || `copia-${Date.now()}-${index}`;
       while (seen.has(id)) id = `${id}-${index}`;
       seen.add(id);
-      const record = { ...item, id };
-      if (originalsById.has(id)) {
-        if (JSON.stringify(originalsById.get(id)) !== JSON.stringify(record)) edits[id] = record;
-      } else {
-        customs.push(record);
-      }
+      return { ...item, id };
     });
-    setEditedResources(edits);
-    setCustomResources(customs);
-    setHiddenIds(catalogoData.filter((r) => !seen.has(r.id)).map((r) => r.id));
+    handleSaveCatalog(next);
     setSelectedCollection("");
   };
 
-  // Renombrar un curso: cambia dc_relation_isPartOf en todos sus recursos
-  // (en los del ETL se guarda como versión editada). Si el nombre ya existe, se unen.
+  // Renombrar un curso: cambia dc_relation_isPartOf en todos sus recursos.
+  // Si el nombre nuevo ya existe, los dos cursos se unen.
   const renameCollection = (oldName, newName) => {
-    setCustomResources((prev) =>
-      prev.map((r) => (r.dc_relation_isPartOf === oldName ? { ...r, dc_relation_isPartOf: newName } : r))
+    handleSaveCatalog(
+      catalogRef.current.map((r) =>
+        (r.dc_relation_isPartOf || "Sin colección") === oldName ? { ...r, dc_relation_isPartOf: newName } : r
+      )
     );
-    setEditedResources((prev) => {
-      const next = { ...prev };
-      for (const original of catalogoData) {
-        const current = next[original.id] || original;
-        if (current.dc_relation_isPartOf === oldName) {
-          next[original.id] = { ...current, dc_relation_isPartOf: newName };
-        }
-      }
-      return next;
-    });
     if (selectedCollection === oldName) setSelectedCollection(newName);
   };
 
   // Eliminar un curso completo con todas sus clases
   const deleteCollection = (name) => {
-    const items = catalog.filter((r) => (r.dc_relation_isPartOf || "Sin colección") === name);
-    deleteResources(items.map((r) => r.id));
+    deleteResources(
+      catalogRef.current.filter((r) => (r.dc_relation_isPartOf || "Sin colección") === name).map((r) => r.id)
+    );
     if (selectedCollection === name) setSelectedCollection("");
   };
+
+  // Recursos de catalogo.json que tienen una versión editada en Supabase
+  const editedResources = useMemo(() => {
+    const upsertedIds = new Set(overrides.upserted.map((r) => r.id));
+    return catalog.filter((r) => ORIGINAL_IDS.has(r.id) && upsertedIds.has(r.id));
+  }, [catalog, overrides]);
 
   /* --------------------------------- Render --------------------------------- */
 
@@ -757,6 +718,22 @@ export default function App() {
         onLogin={openAuth}
         onLogout={logout}
       />
+
+      {syncError && (
+        <div role="alert" className="border-b border-[#C64863]/20 bg-[#C64863]/10">
+          <div className="mx-auto flex max-w-7xl items-start justify-between gap-3 px-4 py-2.5 text-sm text-[#AD3B54] sm:px-6 lg:px-8">
+            <span>{syncError}</span>
+            <button
+              type="button"
+              onClick={() => setSyncError("")}
+              aria-label="Cerrar aviso"
+              className="shrink-0 rounded p-0.5 hover:bg-[#C64863]/10"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Con un tutorial abierto, en pantalla grande el detalle ocupa todo el alto
           bajo la cabecera (sin márgenes ni pie) y cada columna hace su propio scroll */}
@@ -839,7 +816,7 @@ export default function App() {
                 key={editingTutorial?.id ?? "nuevo"}
                 catalog={catalog}
                 originalIds={ORIGINAL_IDS}
-                editedResources={catalog.filter((r) => editedResources[r.id])}
+                editedResources={editedResources}
                 editing={editingTutorial}
                 onUpdate={updateResource}
                 onCancelEdit={cancelEditing}
@@ -856,17 +833,10 @@ export default function App() {
       </main>
 
       <footer className={`py-8 text-center text-xs text-slate-400 ${selectedTutorial ? "lg:hidden" : ""}`}>
-        · CodeLib · Biblioteca Digital de Programación · Beatriz Martín y Francisco Ferro ·
+        CodeLib UGR · Biblioteca Digital de Programación · Metadatos Dublin Core
       </footer>
 
-      <AuthModal
-        isOpen={authOpen}
-        onClose={() => setAuthOpen(false)}
-        profiles={profiles}
-        currentUser={currentUser}
-        onSelectUser={selectUser}
-        onRegister={registerUser}
-      />
+      <AuthModal isOpen={authOpen} onClose={closeAuth} currentUser={currentUser} />
     </div>
   );
 }
@@ -913,7 +883,7 @@ function NavBar({ activeTab, onNavigate, currentUser, onLogin, onLogout }) {
           <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#5782A6] to-[#726CA8] text-white">
             <Code2 className="h-4 w-4" />
           </span>
-          <span className="font-semibold tracking-tight">CodeLib </span>
+          <span className="font-semibold tracking-tight">CodeLib UGR</span>
         </button>
 
         {renderLinks("hidden items-center gap-1 md:flex")}
@@ -1037,7 +1007,7 @@ const ABOUT_CARDS = [
   {
     title: "Nuestra solución",
     text:
-      "CodeLib es una biblioteca digital gratuita y abierta orientada a la iniciación a la programación donde los videotutoriales y sus ficheros de código asociados se almacenan y visualizan de forma conjunta en un mismo sitio.",
+      "CodeLib UGR es una biblioteca digital gratuita y abierta orientada a la iniciación a la programación donde los videotutoriales y sus ficheros de código asociados se almacenan y visualizan de forma conjunta en un mismo sitio.",
     icon: Library,
     tone: "bg-[#726CA8]/15 text-[#726CA8]",
   },
@@ -1064,10 +1034,10 @@ function HomeView({ currentUser, onSearch }) {
         <div aria-hidden="true" className="pointer-events-none absolute -bottom-20 -right-10 h-72 w-72 rounded-full bg-[#E4CDDD]/25 blur-3xl" />
 
         <div className="relative mx-auto max-w-3xl">
-          <p className="text-sm font-medium uppercase tracking-widest text-white/80">CodeLib </p>
+          <p className="text-sm font-medium uppercase tracking-widest text-white/80">CodeLib UGR</p>
           <h1 className="mt-3 text-3xl font-bold tracking-tight sm:text-5xl">{greeting}</h1>
           <p className="mx-auto mt-4 max-w-xl text-white/85">
-            Videotutoriales junto con su código fuente listos para practicar.
+            Videotutoriales y su código fuente, juntos y listos para practicar.
           </p>
 
           <form
@@ -1083,7 +1053,7 @@ function HomeView({ currentUser, onSearch }) {
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Busca un tema, autor…"
+              placeholder="Busca un tema, un lenguaje o un autor…"
               aria-label="Buscar en el catálogo"
               className="w-full rounded-2xl border-0 bg-white py-4 pl-14 pr-32 text-base text-slate-900 shadow-xl outline-none ring-4 ring-white/20 placeholder:text-slate-400 focus:ring-white/40"
             />
@@ -1099,7 +1069,7 @@ function HomeView({ currentUser, onSearch }) {
 
       {/* Motivación del proyecto */}
       <section>
-        <h2 className="text-center text-2xl font-bold tracking-tight text-slate-900">¿De qué trata CodeLib?</h2>
+        <h2 className="text-center text-2xl font-bold tracking-tight text-slate-900">¿De qué trata CodeLib UGR?</h2>
         <div className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-3">
           {ABOUT_CARDS.map(({ title, text, icon: Icon, tone }) => (
             <article key={title} className="rounded-2xl border border-[#D9BAD2]/60 bg-white p-6">
