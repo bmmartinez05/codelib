@@ -740,16 +740,7 @@ function PracticeEditor({ code, onCodeChange, isPython, tutorialPythonCode, lang
           {statusBadge.text}
         </span>
         <div className="flex flex-wrap gap-2">
-          {isPython && tutorialPythonCode && (
-            <button
-              type="button"
-              onClick={() => onCodeChange(tutorialPythonCode)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              Cargar código del tutorial
-            </button>
-          )}
+          
           <button
             type="button"
             onClick={() => onCodeChange(DEFAULT_PRACTICE_CODE)}
