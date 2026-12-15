@@ -13,6 +13,7 @@ import {
   ListVideo,
   Loader2,
   Pencil,
+  Plus,
   RotateCcw,
   Search,
   Trash2,
@@ -25,7 +26,7 @@ import {
 /* ========================================================================== */
 
 const API_KEY_STORAGE = "codelib-youtube-api-key";
-const MAX_CODE_CHARS = 200_000;           // tope por archivo (localStorage es limitado)
+const MAX_CODE_CHARS = 200_000;           // tope por archivo
 const STORAGE_WARNING_KB = 2500;          // aviso si una importación pesa demasiado
 
 // Los 3 tipos de recurso de toda la web
@@ -97,7 +98,7 @@ function slugify(text, max = 16) {
   return (
     String(text || "")
       .normalize("NFD")
-      .replace(/[̀-ͯ]/g, "")
+      .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
@@ -116,7 +117,7 @@ const EXTENSION_TAGS = {
   tsx: "TypeScript", html: "HTML", css: "CSS", sql: "SQL", sh: "Bash", bash: "Bash", c: "C", h: "C",
   cpp: "C++", cc: "C++", hpp: "C++", cs: "C#", java: "Java", kt: "Kotlin", kts: "Kotlin", scala: "Scala",
   go: "Go", rs: "Rust", rb: "Ruby", php: "PHP", swift: "Swift", dart: "Dart", lua: "Lua", pl: "Perl",
-  r: "R", jl: "Julia", hs: "Haskell", ex: "Elixir", exs: "Elixir", erl: "Erlang", clj: "Clojure",
+  r: "R", jl: "Julia", hs: "Haskell", ex: "Elixir", exs: "Elixir", erl: "Elang", clj: "Clojure",
   fs: "F#", vb: "Visual Basic", m: "Objective-C", zig: "Zig", nim: "Nim", cr: "Crystal", v: "V",
   groovy: "Groovy", ps1: "PowerShell", asm: "Ensamblador", f90: "Fortran", cob: "COBOL", pas: "Pascal",
   ml: "OCaml", elm: "Elm", coffee: "CoffeeScript", sol: "Solidity",
@@ -199,6 +200,29 @@ async function fetchJson(url, errorPrefix) {
   return response.json();
 }
 
+async function fetchTextWithTimeout(url, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) return "";
+    const text = await response.text();
+    if (text.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(text);
+        if (typeof parsed?.contents === "string") return parsed.contents;
+      } catch {
+        /* respuesta en texto plano */
+      }
+    }
+    return text;
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /* ========================================================================== */
 /* Importador: YouTube                                                        */
 /* ========================================================================== */
@@ -227,14 +251,32 @@ function collectPlaylistVideos(node, out = [], seen = new Set()) {
 }
 
 async function fetchPlaylistViaProxy(listId, max, onStatus) {
-  onStatus("Leyendo la lista de reproducción de YouTube…");
   const playlistUrl = `https://www.youtube.com/playlist?list=${listId}`;
-  const data = await fetchJson(
+  const proxies = [
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(playlistUrl)}`,
+    `https://corsproxy.io/?${encodeURIComponent(playlistUrl)}`,
+    `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(playlistUrl)}`,
     `https://api.allorigins.win/get?url=${encodeURIComponent(playlistUrl)}`,
-    "No se pudo leer la lista a través de allorigins"
-  );
-  const html = String(data?.contents || "");
-  if (!html) throw new Error("allorigins devolvió una respuesta vacía. Inténtalo de nuevo en unos segundos.");
+  ];
+
+  let html = "";
+  for (let i = 0; i < proxies.length; i += 1) {
+    onStatus(`Leyendo la lista de reproducción de YouTube (servidor ${i + 1}/${proxies.length})…`);
+    const candidate = await fetchTextWithTimeout(proxies[i], 8000);
+    if (
+      candidate &&
+      (candidate.includes("ytInitialData") || candidate.includes("watch?v=") || candidate.includes('"videoId":'))
+    ) {
+      html = candidate;
+      break;
+    }
+  }
+
+  if (!html) {
+    throw new Error(
+      "No se pudo leer la lista de reproducción a través de los servidores proxy (pueden estar saturados o bloqueados por el navegador). Utiliza la opción «Enlaces sueltos»."
+    );
+  }
 
   const match =
     html.match(/var ytInitialData\s*=\s*(\{.+?\})\s*;\s*<\/script>/s) ||
@@ -253,7 +295,7 @@ async function fetchPlaylistViaProxy(listId, max, onStatus) {
     const ids = [...new Set([...html.matchAll(/"videoId":"([\w-]{11})"/g)].map((m) => m[1]))];
     if (ids.length === 0) {
       throw new Error(
-        "No se encontraron vídeos en la página de la lista. YouTube puede haber bloqueado el proxy o mostrado una página de consentimiento. Prueba con una API Key o con la opción «Lista de enlaces»."
+        "No se encontraron vídeos en la página de la lista. Prueba con la opción «Enlaces sueltos»."
       );
     }
     videos = await fetchTitlesWithNoembed(ids.slice(0, max), onStatus);
@@ -350,6 +392,34 @@ function parseRepoUrl(input) {
   return null;
 }
 
+// Admite tanto enlace directo a un archivo (/blob/rama/archivo.py) como raíz del repositorio
+function parseGithubTarget(input) {
+  const text = String(input || "").trim();
+  if (!text) return null;
+
+  const filePatterns = [
+    /github\.com\/([\w.-]+)\/([\w.-]+)\/blob\/([^/]+)\/(.+?)(?:[?#]|$)/i,
+    /raw\.githubusercontent\.com\/([\w.-]+)\/([\w.-]+)\/([^/]+)\/(.+?)(?:[?#]|$)/i,
+    /colab\.research\.google\.com\/github\/([\w.-]+)\/([\w.-]+)\/blob\/([^/]+)\/(.+?)(?:[?#]|$)/i,
+  ];
+  for (const regex of filePatterns) {
+    const match = text.match(regex);
+    if (match) {
+      let path = match[4];
+      try {
+        path = decodeURIComponent(path);
+      } catch {
+        /* mantener ruta original */
+      }
+      return { kind: "file", owner: match[1], repo: match[2], branch: match[3], path };
+    }
+  }
+
+  const repoOnly = parseRepoUrl(text);
+  if (repoOnly) return { kind: "repo", ...repoOnly };
+  return null;
+}
+
 function filterCodeFiles(paths, extensions = CODE_EXTENSIONS) {
   const venvRoots = paths
     .filter((p) => p.endsWith("pyvenv.cfg") && p.includes("/"))
@@ -411,7 +481,7 @@ function blobPath(branch, path) {
   return `${encodeURIComponent(branch)}/${path.split("/").map(encodeURIComponent).join("/")}`;
 }
 
-// Los notebooks se guardan sin salidas (imágenes en base64) para no llenar localStorage
+// Los notebooks se guardan sin salidas (imágenes en base64) para no sobrecargar el almacenamiento
 function cleanNotebook(text) {
   try {
     const nb = JSON.parse(text);
@@ -456,7 +526,7 @@ function tokenize(text) {
   const words = String(text)
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .match(/[a-z]+/g) || [];
   const tokens = new Set();
@@ -593,7 +663,6 @@ export default function AdminPanel({
     <section className="space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Panel de administración</h1>
-        
       </div>
 
       <nav className="flex gap-1 overflow-x-auto border-b border-[#D9BAD2]/60" role="tablist">
@@ -752,7 +821,7 @@ function CoursesTab({ collections, originalIds, editedIds, onEdit, onDelete, onR
 
       {shown.length === 0 ? (
         <div className="rounded-xl border border-dashed border-[#D9BAD2] bg-white px-6 py-12 text-center text-sm text-slate-500">
-          {collections.length === 0 ? "El catálogo está vacío. Importa un curso desde la pestaña «Importar Curso desde URL»." : "Nada coincide con la búsqueda."}
+          {collections.length === 0 ? "El catálogo está vacío. Importa un curso desde la pestaña «Importar curso desde URL»." : "Nada coincide con la búsqueda."}
         </div>
       ) : (
         <ul className="space-y-3">
@@ -1279,25 +1348,32 @@ function shortHash(text) {
 
 function UrlImportTab({ collections, onImport }) {
   const [form, setForm] = useState(EMPTY_IMPORT);
-  const [apiKey, setApiKey] = useState(loadApiKey);
-  const [showApiKey, setShowApiKey] = useState(() => Boolean(loadApiKey()));
+  const [pairedLinks, setPairedLinks] = useState([
+    { id: 1, youtubeUrl: "", githubUrl: "" },
+    { id: 2, youtubeUrl: "", githubUrl: "" },
+  ]);
+  const nextPairId = useRef(3);
+  const [apiKey] = useState(loadApiKey);
   const [errors, setErrors] = useState({});
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
-  // { tipo, rows, files, repo, branch, warnings }
+  // { tipo, pairedMode, rows, files, repo, branch, warnings }
   const [preview, setPreview] = useState(null);
   const [saving, setSaving] = useState(false);
   const contentCache = useRef(new Map());
 
+  const isPairedLinksMode = form.tipo === "completo" && form.videoSource === "links";
   const needsVideo = form.tipo !== "solo_codigo";
-  const needsRepo = form.tipo !== "solo_video";
+  const needsRepo = form.tipo !== "solo_video" && !isPairedLinksMode;
+
+  const cacheKey = (repo, branch, path) => `${repo.owner}/${repo.repo}/${branch}/${path}`;
 
   const update = (field) => (e) => {
     const value = e.target.type === "number" ? Number(e.target.value) : e.target.value;
     setForm((prev) => ({ ...prev, [field]: value }));
-    setErrors((prev) => ({ ...prev, [field]: undefined }));
+    setErrors((prev) => ({ ...prev, [field]: undefined, pairedLinks: undefined }));
   };
 
   const changeType = (e) => {
@@ -1307,29 +1383,65 @@ function UrlImportTab({ collections, onImport }) {
     setSuccess("");
   };
 
+  const updatePairedRow = (id, field, value) => {
+    setPairedLinks((prev) => prev.map((row) => (row.id === id ? { ...row, [field]: value } : row)));
+    setErrors((prev) => ({ ...prev, pairedLinks: undefined }));
+  };
+
+  const addPairedRow = () => {
+    setPairedLinks((prev) => [...prev, { id: nextPairId.current++, youtubeUrl: "", githubUrl: "" }]);
+  };
+
+  const removePairedRow = (id) => {
+    setPairedLinks((prev) => (prev.length > 1 ? prev.filter((row) => row.id !== id) : prev));
+  };
+
   const validate = () => {
     const next = {};
     if (!form.course.trim()) next.course = "El nombre del curso es obligatorio.";
     if (!form.author.trim()) next.author = "El autor o plataforma es obligatorio.";
+
     if (needsVideo && form.videoSource === "playlist" && !extractPlaylistId(form.playlistUrl))
       next.playlistUrl = "Pega una URL de lista de YouTube (con ?list=…).";
-    if (needsVideo && form.videoSource === "links" && !form.links.split(/\s+/).some((l) => extractVideoId(l)))
+
+    if (form.tipo === "solo_video" && form.videoSource === "links" && !form.links.split(/\s+/).some((l) => extractVideoId(l)))
       next.links = "No se ha encontrado ningún enlace de vídeo de YouTube.";
+
+    if (isPairedLinksMode) {
+      const filled = pairedLinks.filter((r) => r.youtubeUrl.trim() || r.githubUrl.trim());
+      if (filled.length === 0 || !filled.some((r) => extractVideoId(r.youtubeUrl))) {
+        next.pairedLinks = "Añade al menos una URL válida de vídeo de YouTube.";
+      } else if (filled.some((r) => !extractVideoId(r.youtubeUrl))) {
+        next.pairedLinks = "Revisa los enlaces de YouTube: alguna fila tiene una URL de vídeo no válida o vacía.";
+      } else if (filled.some((r) => r.githubUrl.trim() && !parseGithubTarget(r.githubUrl))) {
+        next.pairedLinks = "Alguna URL de GitHub no es válida (usa un enlace de archivo .py/.ipynb o de repositorio).";
+      }
+    }
+
     if (needsRepo && !parseRepoUrl(form.repoUrl))
       next.repoUrl = "Formato esperado: https://github.com/usuario/repositorio";
+
     setErrors(next);
     return Object.keys(next).length === 0;
   };
 
-  // Descarga (con caché) los archivos indicados; devuelve los que fallaron
-  const downloadAll = async (repo, branch, paths) => {
+  // Descarga (con caché) los archivos indicados; recibe objetos { repo, branch, path }
+  const downloadAll = async (entries) => {
     const failed = [];
-    const pending = [...new Set(paths.filter((p) => p && !contentCache.current.has(p)))];
+    const pendingMap = new Map();
+    for (const entry of entries) {
+      if (!entry?.path || !entry?.repo || !entry?.branch) continue;
+      const key = cacheKey(entry.repo, entry.branch, entry.path);
+      if (!contentCache.current.has(key) && !pendingMap.has(key)) {
+        pendingMap.set(key, { repo: entry.repo, branch: entry.branch, path: entry.path, key });
+      }
+    }
+    const pending = [...pendingMap.values()];
     let done = 0;
     if (pending.length) setStatus(`Descargando código (0/${pending.length})…`);
-    await mapPool(pending, 4, async (path) => {
+    await mapPool(pending, 4, async ({ repo, branch, path, key }) => {
       try {
-        contentCache.current.set(path, await downloadCode(repo.owner, repo.repo, branch, path));
+        contentCache.current.set(key, await downloadCode(repo.owner, repo.repo, branch, path));
       } catch (err) {
         failed.push(err.message);
       }
@@ -1365,14 +1477,90 @@ function UrlImportTab({ collections, onImport }) {
     const tipo = form.tipo;
 
     try {
-      // 1. Vídeos (Completo y Solo vídeo)
+      // Modo emparejamiento 1 a 1 (Completo + Enlaces sueltos)
+      if (isPairedLinksMode) {
+        const activePairs = pairedLinks
+          .map((row) => ({
+            ...row,
+            videoId: extractVideoId(row.youtubeUrl),
+            githubTarget: parseGithubTarget(row.githubUrl),
+          }))
+          .filter((row) => row.videoId);
+
+        const videoInfos = await fetchTitlesWithNoembed(
+          activePairs.map((r) => r.videoId),
+          setStatus
+        );
+
+        const repoTreesCache = new Map();
+        const rows = [];
+
+        for (let i = 0; i < activePairs.length; i += 1) {
+          const pair = activePairs[i];
+          const info = videoInfos[i] || { videoId: pair.videoId, title: `Vídeo ${pair.videoId}` };
+          const target = pair.githubTarget;
+
+          if (!target) {
+            rows.push({
+              key: `${pair.videoId}-${i}`,
+              selected: true,
+              videoId: pair.videoId,
+              title: info.title,
+              description: "",
+              date: "",
+              path: "",
+              kind: "sin código",
+              repo: null,
+              branch: "",
+            });
+          } else if (target.kind === "file") {
+            rows.push({
+              key: `${pair.videoId}-${i}`,
+              selected: true,
+              videoId: pair.videoId,
+              title: info.title,
+              description: "",
+              date: "",
+              path: target.path,
+              kind: "enlazado",
+              repo: { owner: target.owner, repo: target.repo },
+              branch: target.branch,
+            });
+          } else {
+            const repoKey = `${target.owner}/${target.repo}`;
+            if (!repoTreesCache.has(repoKey)) {
+              repoTreesCache.set(repoKey, await fetchRepoFiles(target.owner, target.repo, setStatus, CODE_EXTENSIONS));
+            }
+            const tree = repoTreesCache.get(repoKey);
+            const matched = matchVideosToFiles([info], tree.files)[0];
+            rows.push({
+              key: `${pair.videoId}-${i}`,
+              selected: true,
+              videoId: pair.videoId,
+              title: info.title,
+              description: "",
+              date: "",
+              path: matched.path,
+              kind: matched.kind,
+              repo: { owner: target.owner, repo: target.repo },
+              branch: tree.branch,
+            });
+          }
+        }
+
+        warnings.push(...(await downloadAll(rows)));
+        setPreview({ tipo, pairedMode: true, rows, files: [], repo: null, branch: "", warnings });
+        return;
+      }
+
+      // 1. Vídeos (Completo por playlist y Solo vídeo)
       let videos = [];
       if (tipo !== "solo_codigo") {
         videos = await fetchVideos(warnings);
         if (videos.length === 0) throw new Error("No se encontró ningún vídeo.");
       }
 
-      // 2. Repositorio (Completo y Solo código)
+      // 2. Repositorio (Completo por playlist y Solo código)
       let repo = null;
       let branch = "";
       let files = [];
@@ -1393,7 +1581,6 @@ function UrlImportTab({ collections, onImport }) {
 
       let rows;
       if (tipo === "solo_codigo") {
-        // Una clase por archivo de código del repositorio
         const max = Math.max(1, Math.min(500, Number(form.maxFiles) || 100));
         if (files.length > max)
           warnings.push(`El repositorio tiene ${files.length} archivos de código; se muestran los ${max} primeros (sube el máximo si quieres más).`);
@@ -1402,14 +1589,13 @@ function UrlImportTab({ collections, onImport }) {
           selected: true,
           path,
           title: titleFromPath(path),
+          repo,
+          branch,
         }));
         if (rows.length === 0) throw new Error("No hay archivos de código que importar.");
       } else {
         const matches =
           tipo === "completo" ? matchVideosToFiles(videos, files) : videos.map(() => ({ path: "", kind: "solo vídeo" }));
-        if (tipo === "completo") {
-          warnings.push(...(await downloadAll(repo, branch, matches.map((m) => m.path))));
-        }
         rows = videos.map((v, i) => ({
           key: `${v.videoId}-${i}`,
           selected: true,
@@ -1419,10 +1605,15 @@ function UrlImportTab({ collections, onImport }) {
           date: v.date || "",
           path: matches[i].path,
           kind: matches[i].kind,
+          repo,
+          branch,
         }));
+        if (tipo === "completo") {
+          warnings.push(...(await downloadAll(rows)));
+        }
       }
 
-      setPreview({ tipo, rows, files, repo, branch, warnings });
+      setPreview({ tipo, pairedMode: false, rows, files, repo, branch, warnings });
     } catch (err) {
       setError(err.message || String(err));
     } finally {
@@ -1437,8 +1628,12 @@ function UrlImportTab({ collections, onImport }) {
   const selectedRows = preview?.rows.filter((r) => r.selected) ?? [];
   const allSelected = preview && selectedRows.length === preview.rows.length;
   const estimatedKb = Math.round(
-    selectedRows.reduce((sum, r) => sum + (contentCache.current.get(r.path)?.length || 0) + (r.description?.length || 0), 0) /
-      1024
+    selectedRows.reduce((sum, r) => {
+      const repo = r.repo || preview?.repo;
+      const branch = r.branch || preview?.branch;
+      const key = repo && branch && r.path ? cacheKey(repo, branch, r.path) : "";
+      return sum + (contentCache.current.get(key)?.length || 0) + (r.description?.length || 0);
+    }, 0) / 1024
   );
 
   const confirm = async () => {
@@ -1446,20 +1641,27 @@ function UrlImportTab({ collections, onImport }) {
     setSaving(true);
     setError("");
     try {
-      const { tipo, repo, branch } = preview;
+      const { tipo } = preview;
+      const rowsWithRepo = selectedRows.map((r) => ({
+        ...r,
+        repo: r.repo || preview.repo,
+        branch: r.branch || preview.branch,
+      }));
+
       // Archivos que aún no se habían descargado (elegidos a mano o de "Solo código")
-      const failed = tipo === "solo_video" ? [] : await downloadAll(repo, branch, selectedRows.map((r) => r.path));
+      const failed = tipo === "solo_video" ? [] : await downloadAll(rowsWithRepo);
 
       const course = form.course.trim();
       const prefix = slugify(course);
       const baseTags = splitTags(form.tags);
-      const githubLink = (path) => `https://github.com/${repo.owner}/${repo.repo}/blob/${blobPath(branch, path)}`;
-      const colabLink = (path) =>
+      const githubLink = (repo, branch, path) =>
+        `https://github.com/${repo.owner}/${repo.repo}/blob/${blobPath(branch, path)}`;
+      const colabLink = (repo, branch, path) =>
         `https://colab.research.google.com/github/${repo.owner}/${repo.repo}/blob/${blobPath(branch, path)}`;
 
-      const items = selectedRows.map((row) => {
+      const items = rowsWithRepo.map((row) => {
+        const { repo, branch } = row;
         if (tipo === "solo_codigo") {
-          // Solo código: campos de vídeo vacíos
           return {
             id: `${prefix}-${slugify(row.path.replace(/\.[^.]+$/, ""), 40)}-${shortHash(row.path)}`,
             dc_title: row.title.trim() || titleFromPath(row.path),
@@ -1471,16 +1673,16 @@ function UrlImportTab({ collections, onImport }) {
             dc_language: form.language,
             video_embed_url: "",
             youtube_url: "",
-            github_url: githubLink(row.path),
-            colab_url: extensionOf(row.path) === "ipynb" ? colabLink(row.path) : "",
+            github_url: githubLink(repo, branch, row.path),
+            colab_url: extensionOf(row.path) === "ipynb" ? colabLink(repo, branch, row.path) : "",
             source_code_url: "",
             code_filename: row.path.split("/").pop(),
-            code_content: contentCache.current.get(row.path) || "",
+            code_content: contentCache.current.get(cacheKey(repo, branch, row.path)) || "",
           };
         }
 
-        // Completo (si el vídeo tiene archivo emparejado) o Solo vídeo
-        const hasFile = tipo === "completo" && Boolean(row.path);
+        // Completo (si el vídeo tiene archivo emparejado/enlazado) o Solo vídeo
+        const hasFile = tipo === "completo" && Boolean(row.path) && Boolean(repo);
         return {
           id: `${prefix}-${row.videoId}`,
           dc_title: row.title.trim() || `Vídeo ${row.videoId}`,
@@ -1492,11 +1694,11 @@ function UrlImportTab({ collections, onImport }) {
           dc_language: form.language,
           video_embed_url: `https://www.youtube.com/embed/${row.videoId}`,
           youtube_url: `https://www.youtube.com/watch?v=${row.videoId}`,
-          github_url: hasFile ? githubLink(row.path) : "",
-          colab_url: hasFile && extensionOf(row.path) === "ipynb" ? colabLink(row.path) : "",
+          github_url: hasFile ? githubLink(repo, branch, row.path) : "",
+          colab_url: hasFile && extensionOf(row.path) === "ipynb" ? colabLink(repo, branch, row.path) : "",
           source_code_url: "",
           code_filename: hasFile ? row.path.split("/").pop() : "",
-          code_content: hasFile ? contentCache.current.get(row.path) || "" : "",
+          code_content: hasFile ? contentCache.current.get(cacheKey(repo, branch, row.path)) || "" : "",
         };
       });
 
@@ -1575,7 +1777,7 @@ function UrlImportTab({ collections, onImport }) {
 
         {/* Vídeos: Completo y Solo vídeo */}
         {needsVideo && (
-          <fieldset className="space-y-3 rounded-xl border border-[#5782A6]/30 bg-[#5782A6]/5 p-4">
+          <fieldset className="space-y-4 rounded-xl border border-[#5782A6]/30 bg-[#5782A6]/5 p-4">
             <legend className="flex items-center gap-2 px-1 text-sm font-semibold text-[#3F6382]">
               <Film className="h-4 w-4" /> Vídeos de YouTube
             </legend>
@@ -1585,7 +1787,7 @@ function UrlImportTab({ collections, onImport }) {
               onChange={update("videoSource")}
               options={[
                 { id: "playlist", label: "Lista de reproducción", icon: ListVideo },
-                { id: "links", label: "Enlaces sueltos (uno por línea)", icon: Link2 },
+                { id: "links", label: "Enlaces sueltos (uno por fila)", icon: Link2 },
               ]}
             />
             {form.videoSource === "playlist" ? (
@@ -1598,27 +1800,101 @@ function UrlImportTab({ collections, onImport }) {
                     placeholder="https://www.youtube.com/playlist?list=…"
                   />
                 </Field>
-                
+                <Field label="Máximo de vídeos" className="sm:w-48">
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={form.maxVideos}
+                    onChange={update("maxVideos")}
+                    className={inputClass("maxVideos")}
+                  />
+                </Field>
+              </div>
+            ) : isPairedLinksMode ? (
+              <div className="space-y-3">
+                <p className="text-xs text-slate-600">
+                  Indica cada vídeo de YouTube y, si tiene código, el enlace directo a su archivo en GitHub (<code>.py</code>,{" "}
+                  <code>.ipynb</code> o <code>.js</code>). Si una clase no tiene código (p. ej. la introducción), deja su campo
+                  de GitHub vacío.
+                </p>
+
+                {errors.pairedLinks && <ErrorBox>{errors.pairedLinks}</ErrorBox>}
+
+                <div className="space-y-2.5">
+                  {pairedLinks.map((row, idx) => (
+                    <div
+                      key={row.id}
+                      className="flex flex-col gap-2 rounded-lg border border-[#D9BAD2]/70 bg-white p-3 sm:flex-row sm:items-center"
+                    >
+                      <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#E4CDDD]/70 text-xs font-semibold text-[#46416E]">
+                        {idx + 1}
+                      </span>
+                      <input
+                        value={row.youtubeUrl}
+                        onChange={(e) => updatePairedRow(row.id, "youtubeUrl", e.target.value)}
+                        aria-label={`URL de YouTube de la clase ${idx + 1}`}
+                        placeholder="URL vídeo YouTube (https://www.youtube.com/watch?v=…)"
+                        className="min-w-0 flex-1 rounded-lg border border-[#D9BAD2] bg-white px-3 py-2 font-mono text-xs outline-none focus:border-[#726CA8] focus:ring-2 focus:ring-[#E4CDDD]"
+                      />
+                      <input
+                        value={row.githubUrl}
+                        onChange={(e) => updatePairedRow(row.id, "githubUrl", e.target.value)}
+                        aria-label={`URL de GitHub de la clase ${idx + 1}`}
+                        placeholder="Opcional: URL archivo GitHub (.py / .ipynb)"
+                        className="min-w-0 flex-1 rounded-lg border border-[#D9BAD2] bg-white px-3 py-2 font-mono text-xs outline-none focus:border-[#726CA8] focus:ring-2 focus:ring-[#E4CDDD]"
+                      />
+                      <button
+                        type="button"
+                        disabled={pairedLinks.length <= 1}
+                        onClick={() => removePairedRow(row.id)}
+                        aria-label={`Eliminar fila ${idx + 1}`}
+                        title="Eliminar fila"
+                        className="self-end rounded-lg p-1.5 text-slate-400 hover:bg-[#C64863]/10 hover:text-[#C64863] disabled:opacity-30 sm:self-center"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={addPairedRow}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#726CA8]/40 bg-white px-3.5 py-2 text-xs font-medium text-[#46416E] transition hover:bg-[#E4CDDD]/40"
+                >
+                  <Plus className="h-4 w-4" />
+                  Añadir otro vídeo
+                </button>
               </div>
             ) : (
-              <Field label="Enlaces de YouTube *" error={errors.links}>
-                <textarea
-                  rows={5}
-                  value={form.links}
-                  onChange={update("links")}
-                  spellCheck={false}
-                  className={`${inputClass("links")} font-mono text-xs`}
-                  placeholder={"https://www.youtube.com/watch?v=…\nhttps://youtu.be/…"}
-                />
-              </Field>
+              <div className="space-y-3">
+                <Field label="Enlaces de YouTube *" error={errors.links}>
+                  <textarea
+                    rows={5}
+                    value={form.links}
+                    onChange={update("links")}
+                    spellCheck={false}
+                    className={`${inputClass("links")} font-mono text-xs`}
+                    placeholder={"https://www.youtube.com/watch?v=…\nhttps://youtu.be/…"}
+                  />
+                </Field>
+                <Field label="Máximo de vídeos" className="sm:w-48">
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={form.maxVideos}
+                    onChange={update("maxVideos")}
+                    className={inputClass("maxVideos")}
+                  />
+                </Field>
+              </div>
             )}
-            <Field label="Máximo de vídeos" className="sm:w-48">
-              <input type="number" min={1} max={200} value={form.maxVideos} onChange={update("maxVideos")} className={inputClass("maxVideos")} />
-            </Field>
           </fieldset>
         )}
 
-        {/* Repositorio: Completo y Solo código */}
+        {/* Repositorio general: Completo (por playlist) y Solo código */}
         {needsRepo && (
           <fieldset className="space-y-3 rounded-xl border border-[#D9BAD2] bg-[#E4CDDD]/20 p-4">
             <legend className="flex items-center gap-2 px-1 text-sm font-semibold text-[#46416E]">
@@ -1648,7 +1924,14 @@ function UrlImportTab({ collections, onImport }) {
                   Kotlin, Swift…). No tendrán vídeo.
                 </p>
                 <Field label="Máximo de archivos" className="sm:w-48">
-                  <input type="number" min={1} max={500} value={form.maxFiles} onChange={update("maxFiles")} className={inputClass("maxFiles")} />
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={form.maxFiles}
+                    onChange={update("maxFiles")}
+                    className={inputClass("maxFiles")}
+                  />
                 </Field>
               </>
             )}
@@ -1702,9 +1985,11 @@ function UrlImportTab({ collections, onImport }) {
               <p className="text-sm text-slate-500">
                 {previewIsCode
                   ? `${preview.rows.length} archivos de ${preview.repo.owner}/${preview.repo.repo} (rama ${preview.branch})`
-                  : `${preview.rows.length} vídeos encontrados`}
+                  : `${preview.rows.length} ${preview.rows.length === 1 ? "vídeo encontrado" : "vídeos encontrados"}`}
                 {preview.tipo === "completo" &&
-                  ` · ${preview.rows.filter((r) => r.path).length} con código de ${preview.repo.owner}/${preview.repo.repo} (rama ${preview.branch})`}
+                  (preview.pairedMode
+                    ? ` · ${preview.rows.filter((r) => r.path).length} con código enlazado`
+                    : ` · ${preview.rows.filter((r) => r.path).length} con código de ${preview.repo.owner}/${preview.repo.repo} (rama ${preview.branch})`)}
               </p>
             </div>
             <button
@@ -1725,8 +2010,8 @@ function UrlImportTab({ collections, onImport }) {
               ))}
               {estimatedKb > STORAGE_WARNING_KB && (
                 <li>
-                  · La selección ocupa unos {estimatedKb.toLocaleString("es-ES")} KB. El navegador guarda como mucho unos
-                  5 MB: desmarca algunas clases o descarga una copia de seguridad tras importar.
+                  · La selección ocupa unos {estimatedKb.toLocaleString("es-ES")} KB. Desmarca algunas clases si no necesitas
+                  todas.
                 </li>
               )}
             </ul>
@@ -1788,24 +2073,42 @@ function UrlImportTab({ collections, onImport }) {
                       {previewIsCode ? (
                         <span className="font-mono text-xs text-slate-500">{row.path}</span>
                       ) : preview.tipo === "completo" ? (
-                        <div className="flex items-center gap-2">
-                          <select
-                            value={row.path}
-                            onChange={(e) =>
-                              updateRow(row.key, { path: e.target.value, kind: e.target.value ? "elegido" : "sin código" })
-                            }
-                            aria-label={`Archivo de código de la fila ${index + 1}`}
-                            className="max-w-[18rem] rounded-md border border-[#D9BAD2] px-2 py-1 font-mono text-xs"
-                          >
-                            <option value="">— Sin código —</option>
-                            {preview.files.map((f) => (
-                              <option key={f} value={f}>
-                                {f}
-                              </option>
-                            ))}
-                          </select>
-                          <MatchBadge kind={row.kind} />
-                        </div>
+                        preview.pairedMode ? (
+                          <div className="flex items-center gap-2">
+                            {row.path ? (
+                              <>
+                                <span
+                                  title={row.repo ? `${row.repo.owner}/${row.repo.repo}/${row.path}` : row.path}
+                                  className="max-w-[18rem] truncate font-mono text-xs text-slate-600"
+                                >
+                                  {row.path}
+                                </span>
+                                <MatchBadge kind={row.kind} />
+                              </>
+                            ) : (
+                              <MatchBadge kind="sin código" />
+                            )}
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <select
+                              value={row.path}
+                              onChange={(e) =>
+                                updateRow(row.key, { path: e.target.value, kind: e.target.value ? "elegido" : "sin código" })
+                              }
+                              aria-label={`Archivo de código de la fila ${index + 1}`}
+                              className="max-w-[18rem] rounded-md border border-[#D9BAD2] px-2 py-1 font-mono text-xs"
+                            >
+                              <option value="">— Sin código —</option>
+                              {preview.files.map((f) => (
+                                <option key={f} value={f}>
+                                  {f}
+                                </option>
+                              ))}
+                            </select>
+                            <MatchBadge kind={row.kind} />
+                          </div>
+                        )
                       ) : (
                         <span className="text-xs text-slate-400">Solo vídeo</span>
                       )}
@@ -1823,6 +2126,7 @@ function UrlImportTab({ collections, onImport }) {
 
 function MatchBadge({ kind }) {
   const styles = {
+    enlazado: "bg-[#726CA8]/15 text-[#4F4A85]",
     coincidencia: "bg-[#726CA8]/15 text-[#4F4A85]",
     aproximado: "bg-[#C64863]/10 text-[#AD3B54]",
     elegido: "bg-[#5782A6]/15 text-[#3F6382]",
@@ -1930,8 +2234,8 @@ function BackupTab({ catalog, onImport, onRestore }) {
             Descarga el catálogo actualizado para guardarlo en el proyecto o restaura una copia anterior.
           </p>
           <p className="mt-2 text-xs text-slate-500">
-            Para que los cambios queden fijos en la web, sustituye <code>src/data/catalogo.json</code> por el archivo
-            descargado.
+            Los cambios hechos desde el Panel de Administración se sincronizan automáticamente con Supabase. Si quieres
+            consolidarlos en el fichero estático, sustituye <code>src/data/catalogo.json</code> por el archivo descargado.
           </p>
         </div>
       </div>
