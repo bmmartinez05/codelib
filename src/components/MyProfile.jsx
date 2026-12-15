@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, Check, CheckCircle2, Clock, Lock, LogOut, Mail, ShieldCheck, Star, User } from "lucide-react";
+import { ArrowRight, Check, CheckCircle2, Clock, Download, Lock, LogOut, Mail, ShieldCheck, Star, User } from "lucide-react";
 import { getInitials, getRoleLabel } from "../utils/catalogUtils";
+import tutorialPdf from "../assets/tutorial.pdf";
 
 /* -------------------------------------------------------------------------- */
 /* Paleta                                                                     */
@@ -120,21 +121,34 @@ export default function MyProfile({
         <div className="h-1.5 bg-gradient-to-r from-[#5782A6] via-[#726CA8] to-[#C64863]" />
 
         <div className="p-6 sm:p-8">
-          <div className="flex items-center gap-4">
-            <span
-              aria-hidden="true"
-              className={`flex h-16 w-16 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-xl font-semibold text-white ring-4 ring-[#E4CDDD] ${
-                isAdmin ? "from-[#5782A6] to-[#726CA8]" : "from-[#726CA8] to-[#C64863]"
-              }`}
-            >
-              {getInitials(currentUser.fullName)}
-            </span>
-            <div className="min-w-0">
-              <h2 className="truncate text-xl font-bold tracking-tight text-slate-900">{currentUser.fullName}</h2>
-              <p className="mt-0.5 text-sm text-slate-500">
-                Te llamamos <strong className="font-semibold text-slate-700">{currentUser.alias}</strong>
-              </p>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              <span
+                aria-hidden="true"
+                className={`flex h-16 w-16 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-xl font-semibold text-white ring-4 ring-[#E4CDDD] ${
+                  isAdmin ? "from-[#5782A6] to-[#726CA8]" : "from-[#726CA8] to-[#C64863]"
+                }`}
+              >
+                {getInitials(currentUser.fullName)}
+              </span>
+              <div className="min-w-0">
+                <h2 className="truncate text-xl font-bold tracking-tight text-slate-900">{currentUser.fullName}</h2>
+                <p className="mt-0.5 text-sm text-slate-500">
+                  Te llamamos <strong className="font-semibold text-slate-700">{currentUser.alias}</strong>
+                </p>
+              </div>
             </div>
+
+            {isAdmin && (
+              <a
+                href={tutorialPdf}
+                download="Tutorial de gestión de contenidos - CodeLib.pdf"
+                className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium shadow-sm transition ${PRIMARY_BUTTON}`}
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                Tutorial
+              </a>
+            )}
           </div>
 
           <dl className="mt-8 grid grid-cols-1 gap-5 border-t border-[#D9BAD2]/50 pt-6 sm:grid-cols-3">
