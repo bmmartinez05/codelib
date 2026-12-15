@@ -251,56 +251,53 @@ function collectPlaylistVideos(node, out = [], seen = new Set()) {
 }
 
 async function fetchPlaylistViaProxy(listId, max, onStatus) {
-  const playlistUrl = `https://www.youtube.com/playlist?list=${listId}`;
+  onStatus("Leyendo la lista de reproducción de YouTube…");
+
+  // 1. En Vercel: endpoint propio en el mismo dominio (sin bloqueos CORS ni de navegador)
+  try {
+    const res = await fetch(`/api/playlist?list=${encodeURIComponent(listId)}`);
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data?.videos) && data.videos.length > 0) {
+        return data.videos.slice(0, max);
+      }
+    }
+  } catch {
+    /* en desarrollo local (vite) continúa al respaldo RSS */
+  }
+
+  // 2. Respaldo: feed RSS oficial de YouTube (no activa el muro de cookies europeo)
+  const rssUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(listId)}`;
   const proxies = [
-    `https://api.allorigins.win/raw?url=${encodeURIComponent(playlistUrl)}`,
-    `https://corsproxy.io/?${encodeURIComponent(playlistUrl)}`,
-    `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(playlistUrl)}`,
-    `https://api.allorigins.win/get?url=${encodeURIComponent(playlistUrl)}`,
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`,
+    `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(rssUrl)}`,
   ];
 
-  let html = "";
-  for (let i = 0; i < proxies.length; i += 1) {
-    onStatus(`Leyendo la lista de reproducción de YouTube (servidor ${i + 1}/${proxies.length})…`);
-    const candidate = await fetchTextWithTimeout(proxies[i], 8000);
-    if (
-      candidate &&
-      (candidate.includes("ytInitialData") || candidate.includes("watch?v=") || candidate.includes('"videoId":'))
-    ) {
-      html = candidate;
-      break;
+  for (const proxyUrl of proxies) {
+    const xml = await fetchTextWithTimeout(proxyUrl, 8000);
+    if (xml && xml.includes("<yt:videoId>")) {
+      const videos = [];
+      for (const entry of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+        const block = entry[1];
+        const idMatch = block.match(/<yt:videoId>([\w-]{11})<\/yt:videoId>/);
+        const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/);
+        if (!idMatch || !titleMatch) continue;
+        const descMatch = block.match(/<media:description>([\s\S]*?)<\/media:description>/);
+        const pubMatch = block.match(/<published>(\d{4}-\d{2}-\d{2})/);
+        videos.push({
+          videoId: idMatch[1],
+          title: titleMatch[1].replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim(),
+          description: descMatch ? descMatch[1].replace(/&amp;/g, "&").trim() : "",
+          date: pubMatch ? pubMatch[1] : "",
+        });
+      }
+      if (videos.length > 0) return videos.slice(0, max);
     }
   }
 
-  if (!html) {
-    throw new Error(
-      "No se pudo leer la lista de reproducción a través de los servidores proxy (pueden estar saturados o bloqueados por el navegador). Utiliza la opción «Enlaces sueltos»."
-    );
-  }
-
-  const match =
-    html.match(/var ytInitialData\s*=\s*(\{.+?\})\s*;\s*<\/script>/s) ||
-    html.match(/window\["ytInitialData"\]\s*=\s*(\{.+?\})\s*;/s);
-
-  let videos = [];
-  if (match) {
-    try {
-      videos = collectPlaylistVideos(JSON.parse(match[1]));
-    } catch {
-      videos = [];
-    }
-  }
-  // Respaldo: si cambia la estructura de la página, al menos rescatamos los IDs
-  if (videos.length === 0) {
-    const ids = [...new Set([...html.matchAll(/"videoId":"([\w-]{11})"/g)].map((m) => m[1]))];
-    if (ids.length === 0) {
-      throw new Error(
-        "No se encontraron vídeos en la página de la lista. Prueba con la opción «Enlaces sueltos»."
-      );
-    }
-    videos = await fetchTitlesWithNoembed(ids.slice(0, max), onStatus);
-  }
-  return videos.slice(0, max).map((v) => ({ ...v, description: "", date: "" }));
+  throw new Error(
+    "No se pudo leer la lista desde el navegador. Si estás en local, prueba en la web publicada o usa la opción «Enlaces sueltos»."
+  );
 }
 
 async function fetchPlaylistViaApi(listId, apiKey, max, onStatus) {
