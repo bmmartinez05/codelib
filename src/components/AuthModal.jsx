@@ -264,7 +264,7 @@ export default function AuthModal({ isOpen, onClose, currentUser }) {
         <div className="flex items-start justify-between gap-4 border-b border-[#D9BAD2]/60 px-6 pb-4 pt-5">
           <div>
             <h2 id="auth-modal-title" className="text-lg font-bold text-slate-900">
-              Tu cuenta en CodeLib UGR
+              Tu cuenta en CodeLib
             </h2>
             <p className="mt-0.5 text-sm text-slate-500">
               {currentUser

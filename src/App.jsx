@@ -833,7 +833,7 @@ export default function App() {
       </main>
 
       <footer className={`py-8 text-center text-xs text-slate-400 ${selectedTutorial ? "lg:hidden" : ""}`}>
-        CodeLib UGR · Biblioteca Digital de Programación · Metadatos Dublin Core
+        CodeLib · Biblioteca Digital de Programación · Beatriz Martín Martínez y Francisco Ferro Garrido
       </footer>
 
       <AuthModal isOpen={authOpen} onClose={closeAuth} currentUser={currentUser} />
@@ -883,7 +883,7 @@ function NavBar({ activeTab, onNavigate, currentUser, onLogin, onLogout }) {
           <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#5782A6] to-[#726CA8] text-white">
             <Code2 className="h-4 w-4" />
           </span>
-          <span className="font-semibold tracking-tight">CodeLib UGR</span>
+          <span className="font-semibold tracking-tight">CodeLib</span>
         </button>
 
         {renderLinks("hidden items-center gap-1 md:flex")}
@@ -1007,7 +1007,7 @@ const ABOUT_CARDS = [
   {
     title: "Nuestra solución",
     text:
-      "CodeLib UGR es una biblioteca digital gratuita y abierta orientada a la iniciación a la programación donde los videotutoriales y sus ficheros de código asociados se almacenan y visualizan de forma conjunta en un mismo sitio.",
+      "CodeLib es una biblioteca digital gratuita y abierta orientada a la iniciación a la programación donde los videotutoriales y sus ficheros de código asociados se almacenan y visualizan de forma conjunta en un mismo sitio.",
     icon: Library,
     tone: "bg-[#726CA8]/15 text-[#726CA8]",
   },
@@ -1034,7 +1034,7 @@ function HomeView({ currentUser, onSearch }) {
         <div aria-hidden="true" className="pointer-events-none absolute -bottom-20 -right-10 h-72 w-72 rounded-full bg-[#E4CDDD]/25 blur-3xl" />
 
         <div className="relative mx-auto max-w-3xl">
-          <p className="text-sm font-medium uppercase tracking-widest text-white/80">CodeLib UGR</p>
+          <p className="text-sm font-medium uppercase tracking-widest text-white/80">CodeLib</p>
           <h1 className="mt-3 text-3xl font-bold tracking-tight sm:text-5xl">{greeting}</h1>
           <p className="mx-auto mt-4 max-w-xl text-white/85">
             Videotutoriales y su código fuente, juntos y listos para practicar.
@@ -1069,7 +1069,7 @@ function HomeView({ currentUser, onSearch }) {
 
       {/* Motivación del proyecto */}
       <section>
-        <h2 className="text-center text-2xl font-bold tracking-tight text-slate-900">¿De qué trata CodeLib UGR?</h2>
+        <h2 className="text-center text-2xl font-bold tracking-tight text-slate-900">¿De qué trata CodeLib?</h2>
         <div className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-3">
           {ABOUT_CARDS.map(({ title, text, icon: Icon, tone }) => (
             <article key={title} className="rounded-2xl border border-[#D9BAD2]/60 bg-white p-6">

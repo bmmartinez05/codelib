@@ -217,7 +217,7 @@ def descargar_codigo(repo: str, rama: str, ruta: str) -> str:
     return texto[:250_000]
 
 # ==========================================================================
-# 4. TRANSFORMACIÓN (DUBLIN CORE) Y GUARDADO EN CATALOGO.JSON
+# 4. METADATOS Y GUARDADO EN CATALOGO.JSON
 # ==========================================================================
 def construir_registro(curso: dict, video: dict | None, repo: str, rama: str, ruta_codigo: str | None) -> dict:
     tipo = curso.get("tipo_fuente", "codigo")
